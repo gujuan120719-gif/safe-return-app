@@ -422,7 +422,7 @@ export const SafeMap: React.FC<SafeMapProps> = ({
 
       // 출발/도착 핀과 실제 도로 시작/끝점이 건물 내부 등으로 떨어져 있을 경우 점선으로 자연스럽게 연결
       const activeCoords = isSafeSelected ? safeCoords : shortestCoords;
-      const connectorFeatures: Feature[] = [];
+      const connectorFeatures: Feature<LineString>[] = [];
       if (activeCoords.length > 0) {
         const userMerc = fromLonLat([currentCoords.longitude, currentCoords.latitude]);
         const startSnap = activeCoords[0];

@@ -110,7 +110,10 @@ export async function fetchRealRoadRoutes(
     fetchViaWaypointOsrmFootRoute(startLng, startLat, wp, destLng, destLat, facilities)
   );
 
-  const [directRoutes, ...viaResults] = await Promise.all([directPromise, ...viaPromises]);
+  const [directRoutes, viaResults] = await Promise.all([
+    directPromise,
+    Promise.all(viaPromises),
+  ]);
 
   // 차량 전용 도로 및 유턴/왕복(왔다갔다) 구간 제거
   const cleanDirectRoutes = directRoutes.filter((r) => !isRouteInvalid(r));
@@ -249,11 +252,11 @@ function hasBacktrackingGeometry(coordinates: [number, number][]): boolean {
       const distBtoA = pointToSegmentDist(midBx, midBy, a.x1, a.y1, a.x2, a.y2);
       const distAtoB = pointToSegmentDist(midAx, midAy, b.x1, b.y1, b.x2, b.y2);
 
-      if (Math.min(distBtoA, distAtoB) < 16) {
+      if (Math.min(distBtoA, distAtoB) < 18) {
         const overlap = Math.min(a.len, b.len);
-        if (overlap > 12) return true;
+        if (overlap > 10) return true;
         overlappedMeters += overlap;
-        if (overlappedMeters > 20) return true;
+        if (overlappedMeters > 16) return true;
       }
     }
   }
