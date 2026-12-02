@@ -16,6 +16,9 @@ import {
 interface ControlPanelProps {
   startCoords: LocationCoords;
   destination: DestinationPoint | null;
+  candidatePoint: { latitude: number; longitude: number } | null;
+  onConfirmCandidatePoint: () => void;
+  onCancelCandidatePoint: () => void;
   onClearDestination: () => void;
   selectedFacility: SafetyFacility | null;
   onCloseFacility: () => void;
@@ -29,6 +32,9 @@ interface ControlPanelProps {
 
 export const ControlPanel: React.FC<ControlPanelProps> = ({
   destination,
+  candidatePoint,
+  onConfirmCandidatePoint,
+  onCancelCandidatePoint,
   onClearDestination,
   selectedFacility,
   onCloseFacility,
@@ -61,27 +67,54 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
         </div>
       )}
 
-      {/* 2. 목적지가 없을 때: 안내 홈 바 */}
-      {!destination ? (
-        <div className="home-guide-drawer">
-          <div className="drawer-indicator" />
-          <div className="home-guide-content">
-            <div className="guide-icon-box">
-              <MapPin size={20} color="#2563EB" />
+      {/* 1-2. 지도 터치/길게 누르기 시 목적지 확정 전 확인 카드 (실수 터치 방지) */}
+      {candidatePoint && (
+        <div className="candidate-confirm-card">
+          <div className="candidate-info-row">
+            <div className="candidate-pin-badge">
+              <MapPin size={18} color="#D97706" />
             </div>
-            <div className="guide-texts">
-              <strong>지도를 터치하여 목적지를 지정하세요</strong>
-              <p>실제 보행 도로망을 따라 안심길과 최단길이 계산됩니다.</p>
+            <div className="candidate-texts">
+              <strong>
+                {destination ? '목적지를 선택한 위치로 변경할까요?' : '이 위치를 목적지로 지정할까요?'}
+              </strong>
+              <p>확인 버튼을 눌러야 기존 목적지나 경로가 바뀝니다.</p>
             </div>
           </div>
-
-          <div className="home-actions-bar">
-            <button className="btn-vibe-test-outlined" onClick={onTriggerDangerAlert}>
-              <AlertTriangle size={15} />
-              위험 구역 진동 테스트
+          <div className="candidate-actions">
+            <button className="btn-candidate-cancel" onClick={onCancelCandidatePoint}>
+              취소
+            </button>
+            <button className="btn-candidate-confirm" onClick={onConfirmCandidatePoint}>
+              {destination ? '여기로 목적지 변경' : '이곳을 목적지로 설정'}
             </button>
           </div>
         </div>
+      )}
+
+      {/* 2. 목적지가 없을 때: 안내 홈 바 */}
+      {!destination ? (
+        !candidatePoint && (
+          <div className="home-guide-drawer">
+            <div className="drawer-indicator" />
+            <div className="home-guide-content">
+              <div className="guide-icon-box">
+                <MapPin size={20} color="#2563EB" />
+              </div>
+              <div className="guide-texts">
+                <strong>지도를 터치하거나 길게 눌러 핀을 찍어보세요</strong>
+                <p>핀을 찍은 뒤 [목적지로 설정]을 눌러야 안내가 시작됩니다.</p>
+              </div>
+            </div>
+
+            <div className="home-actions-bar">
+              <button className="btn-vibe-test-outlined" onClick={onTriggerDangerAlert}>
+                <AlertTriangle size={15} />
+                위험 구역 진동 테스트
+              </button>
+            </div>
+          </div>
+        )
       ) : (
         /* 3. 목적지가 지정되었을 때: 보행자 길찾기 패널 */
         <div className="route-result-drawer">

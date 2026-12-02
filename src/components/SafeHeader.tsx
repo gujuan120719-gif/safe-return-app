@@ -87,7 +87,7 @@ export const SafeHeader: React.FC<SafeHeaderProps> = ({
         <input
           type="text"
           className="original-search-field"
-          placeholder={destination ? `도착: ${destination.name}` : "어디로 갈까요? (지도를 터치해도 됩니다)"}
+          placeholder={destination ? `도착: ${destination.name}` : "어디로 갈까요? (검색 또는 지도 핀 선택)"}
           value={searchText}
           onChange={(e) => setSearchText(e.target.value)}
         />

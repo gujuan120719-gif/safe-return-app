@@ -17,8 +17,9 @@ export default function App() {
   const [facilities, setFacilities] = useState<SafetyFacility[]>([]);
   const [selectedFacility, setSelectedFacility] = useState<SafetyFacility | null>(null);
 
-  // 목적지 상태
+  // 목적지 상태 및 지도 선택 임시 핀(오작동 방지)
   const [destination, setDestination] = useState<DestinationPoint | null>(null);
+  const [candidatePoint, setCandidatePoint] = useState<{ latitude: number; longitude: number } | null>(null);
 
   // 실제 도로망 라우팅 데이터 및 로딩 상태
   const [routeData, setRouteData] = useState<DualRouteResult | null>(null);
@@ -78,13 +79,15 @@ export default function App() {
     };
   }, [destination, coords, facilities]);
 
-  // 지도 빈 곳 터치 시 목적지 즉시 지정
-  const handleMapClickToSetDestination = (clickCoords: { latitude: number; longitude: number }) => {
+  // 임시 선택 핀 확정 시에만 실제 목적지로 변경
+  const handleConfirmCandidatePoint = () => {
+    if (!candidatePoint) return;
     setDestination({
       name: '지정 위치 📍',
-      latitude: clickCoords.latitude,
-      longitude: clickCoords.longitude,
+      latitude: candidatePoint.latitude,
+      longitude: candidatePoint.longitude,
     });
+    setCandidatePoint(null);
     triggerVibration('safe');
   };
 
@@ -124,11 +127,13 @@ export default function App() {
           onToggleFilter={handleToggleFilter}
           destination={destination}
           onSelectDestination={(dest) => {
+            setCandidatePoint(null);
             setDestination(dest);
             triggerVibration('safe');
           }}
           onClearDestination={() => {
             setDestination(null);
+            setCandidatePoint(null);
             setRouteData(null);
             setIsNavigating(false);
           }}
@@ -145,13 +150,16 @@ export default function App() {
         showRoutes={showRoutes}
         selectedRouteType={selectedRouteType}
         destination={destination}
+        candidatePoint={candidatePoint}
+        hasSelectedFacility={Boolean(selectedFacility)}
         routeData={routeData}
         isLoadingRoute={isLoadingRoute}
         isNavigating={isNavigating}
         onFacilityClick={(facility) => setSelectedFacility(facility)}
-        onMapClickToSetDestination={(coords) => {
+        onCloseFacility={() => setSelectedFacility(null)}
+        onSelectCandidatePoint={(clickCoords) => {
           if (!isNavigating) {
-            handleMapClickToSetDestination(coords);
+            setCandidatePoint(clickCoords);
           }
         }}
       />
@@ -170,8 +178,12 @@ export default function App() {
         <ControlPanel
           startCoords={coords}
           destination={destination}
+          candidatePoint={candidatePoint}
+          onConfirmCandidatePoint={handleConfirmCandidatePoint}
+          onCancelCandidatePoint={() => setCandidatePoint(null)}
           onClearDestination={() => {
             setDestination(null);
+            setCandidatePoint(null);
             setRouteData(null);
             setIsNavigating(false);
           }}
@@ -181,6 +193,7 @@ export default function App() {
           onSelectRouteType={handleSelectRouteType}
           onTriggerDangerAlert={alertDangerZone}
           onStartNavigation={() => {
+            setCandidatePoint(null);
             setIsNavigating(true);
             triggerVibration('safe');
           }}

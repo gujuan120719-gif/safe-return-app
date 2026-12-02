@@ -24,11 +24,14 @@ interface SafeMapProps {
   showRoutes: boolean;
   selectedRouteType: RouteType;
   destination: DestinationPoint | null;
+  candidatePoint: { latitude: number; longitude: number } | null;
+  hasSelectedFacility: boolean;
   routeData: DualRouteResult | null;
   isLoadingRoute: boolean;
   isNavigating?: boolean;
   onFacilityClick?: (facility: SafetyFacility) => void;
-  onMapClickToSetDestination?: (coords: { latitude: number; longitude: number }) => void;
+  onCloseFacility?: () => void;
+  onSelectCandidatePoint?: (coords: { latitude: number; longitude: number }) => void;
 }
 
 export const SafeMap: React.FC<SafeMapProps> = ({
@@ -39,11 +42,14 @@ export const SafeMap: React.FC<SafeMapProps> = ({
   showRoutes,
   selectedRouteType,
   destination,
+  candidatePoint,
+  hasSelectedFacility,
   routeData,
   isLoadingRoute,
   isNavigating = false,
   onFacilityClick,
-  onMapClickToSetDestination,
+  onCloseFacility,
+  onSelectCandidatePoint,
 }) => {
   const mapElement = useRef<HTMLDivElement>(null);
   const mapRef = useRef<Map | null>(null);
@@ -51,7 +57,24 @@ export const SafeMap: React.FC<SafeMapProps> = ({
   const userSourceRef = useRef<VectorSource>(new VectorSource());
   const facilitySourceRef = useRef<VectorSource>(new VectorSource());
   const routeSourceRef = useRef<VectorSource>(new VectorSource());
+  const candidateSourceRef = useRef<VectorSource>(new VectorSource());
   const isFirstGpsCenteredRef = useRef(false);
+  const lastFittedRouteRef = useRef<DualRouteResult | null>(null);
+
+  // 지도 이벤트 핸들러에서 항상 최신 상태/콜백을 참조하기 위한 Ref
+  const isNavigatingRef = useRef(isNavigating);
+  const hasDestinationRef = useRef(Boolean(destination));
+  const hasSelectedFacilityRef = useRef(hasSelectedFacility);
+  const onFacilityClickRef = useRef(onFacilityClick);
+  const onCloseFacilityRef = useRef(onCloseFacility);
+  const onSelectCandidatePointRef = useRef(onSelectCandidatePoint);
+
+  isNavigatingRef.current = isNavigating;
+  hasDestinationRef.current = Boolean(destination);
+  hasSelectedFacilityRef.current = hasSelectedFacility;
+  onFacilityClickRef.current = onFacilityClick;
+  onCloseFacilityRef.current = onCloseFacility;
+  onSelectCandidatePointRef.current = onSelectCandidatePoint;
 
   // 브이월드 키 자동 인식 (언더바 여부 상관없이 모두 지원)
   const vworldKey = import.meta.env.VITE_VWORLD_API_KEY || (import.meta.env as any).VITEVWORLDAPIKEY;
@@ -79,6 +102,11 @@ export const SafeMap: React.FC<SafeMapProps> = ({
       zIndex: 10,
     });
 
+    const candidateLayer = new VectorLayer({
+      source: candidateSourceRef.current,
+      zIndex: 15,
+    });
+
     const userLayer = new VectorLayer({
       source: userSourceRef.current,
       zIndex: 20,
@@ -88,7 +116,7 @@ export const SafeMap: React.FC<SafeMapProps> = ({
 
     const map = new Map({
       target: mapElement.current,
-      layers: [baseLayer, routeLayer, facilityLayer, userLayer],
+      layers: [baseLayer, routeLayer, facilityLayer, candidateLayer, userLayer],
       view: new View({
         center: initialCenter,
         zoom: 16,
@@ -98,29 +126,108 @@ export const SafeMap: React.FC<SafeMapProps> = ({
       controls: [],
     });
 
-    // 지도 터치 시 해당 좌표를 목적지로 지정
+    // 길게 누르기(롱프레스) 감지 및 오작동 방지용 터치 제어
+    let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+    let longPressTriggered = false;
+    let pressStartPixel: [number, number] | null = null;
+
+    const clearLongPress = () => {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+      pressStartPixel = null;
+    };
+
+    map.on('pointerdown', (evt) => {
+      if (evt.originalEvent instanceof MouseEvent && evt.originalEvent.button !== 0) return;
+      clearLongPress();
+      longPressTriggered = false;
+      pressStartPixel = [evt.pixel[0], evt.pixel[1]];
+      const downCoordinate = evt.coordinate;
+
+      longPressTimer = setTimeout(() => {
+        longPressTriggered = true;
+        if (isNavigatingRef.current) return;
+
+        const lonLat = toLonLat(downCoordinate);
+        onSelectCandidatePointRef.current?.({
+          longitude: lonLat[0],
+          latitude: lonLat[1],
+        });
+      }, 450);
+    });
+
+    map.on('pointermove', (evt) => {
+      if (!pressStartPixel || !longPressTimer) return;
+      const dx = evt.pixel[0] - pressStartPixel[0];
+      const dy = evt.pixel[1] - pressStartPixel[1];
+      if (Math.hypot(dx, dy) > 8) {
+        clearLongPress();
+      }
+    });
+
+    map.on('pointerup', () => {
+      clearLongPress();
+      if (longPressTriggered) {
+        setTimeout(() => {
+          longPressTriggered = false;
+        }, 350);
+      }
+    });
+
+    map.on('movestart', clearLongPress);
+
+    const viewport = map.getViewport();
+    viewport.addEventListener('pointercancel', clearLongPress);
+
+    // 지도 단타 터치 처리:
+    // - 시설물 마커 터치 시 팝업 표시
+    // - 이미 목적지가 설정되었거나 내비 주행 중일 때는 실수 터치를 원천 차단!
+    // - 목적지가 없을 때만 '임시 선택 핀'을 띄워 확인 버튼을 누르게 유도
     map.on('singleclick', (evt) => {
+      if (longPressTriggered) {
+        longPressTriggered = false;
+        return;
+      }
+
       let clickedFacility = false;
       map.forEachFeatureAtPixel(evt.pixel, (feature) => {
+        if (clickedFacility) return;
         const facilityData = feature.get('facilityData') as SafetyFacility;
-        if (facilityData && onFacilityClick) {
-          onFacilityClick(facilityData);
+        if (facilityData && onFacilityClickRef.current) {
+          onFacilityClickRef.current(facilityData);
           clickedFacility = true;
         }
       });
 
-      if (!clickedFacility && onMapClickToSetDestination) {
-        const lonLat = toLonLat(evt.coordinate);
-        onMapClickToSetDestination({
-          longitude: lonLat[0],
-          latitude: lonLat[1],
-        });
+      if (clickedFacility) return;
+      if (isNavigatingRef.current) return;
+
+      // 시설물 팝업이 열려 있었다면 빈 곳 터치 시 팝업만 닫음
+      if (hasSelectedFacilityRef.current) {
+        onCloseFacilityRef.current?.();
+        return;
       }
+
+      // 이미 원하는 목적지가 지정된 상태에서는 실수로 한 번 터치해도 절대 덮어쓰지 않음!
+      // (새 위치로 바꾸고 싶을 때는 지도 길게 누르기 0.5초 사용)
+      if (hasDestinationRef.current) {
+        return;
+      }
+
+      const lonLat = toLonLat(evt.coordinate);
+      onSelectCandidatePointRef.current?.({
+        longitude: lonLat[0],
+        latitude: lonLat[1],
+      });
     });
 
     mapRef.current = map;
 
     return () => {
+      clearLongPress();
+      viewport.removeEventListener('pointercancel', clearLongPress);
       map.setTarget(undefined);
     };
   }, [vworldKey]);
@@ -288,8 +395,9 @@ export const SafeMap: React.FC<SafeMapProps> = ({
         routeSourceRef.current.addFeatures([safeRouteFeature, shortestRouteFeature, destFeature]);
       }
 
-      // 화면에 출발지와 목적지 전체가 적절히 들어오도록 자동 줌
-      if (mapRef.current) {
+      // 새 경로가 계산되었을 때만 화면에 출발지와 목적지 전체가 들어오도록 자동 줌 (내비 주행 중 제외)
+      if (mapRef.current && !isNavigating && routeData !== lastFittedRouteRef.current) {
+        lastFittedRouteRef.current = routeData;
         const extent = routeSourceRef.current.getExtent();
         if (extent && isFinite(extent[0])) {
           mapRef.current.getView().fit(extent, {
@@ -300,9 +408,53 @@ export const SafeMap: React.FC<SafeMapProps> = ({
         }
       }
     } else {
+      lastFittedRouteRef.current = null;
       routeSourceRef.current.addFeature(destFeature);
     }
-  }, [destination, routeData, showRoutes, selectedRouteType, currentCoords]);
+  }, [destination, routeData, showRoutes, selectedRouteType, currentCoords, isNavigating]);
+
+  // 5. 목적지 확정 전 임시 선택 핀 렌더링 (실수 터치 방지용)
+  useEffect(() => {
+    candidateSourceRef.current.clear();
+    if (!candidatePoint) return;
+
+    const coord = fromLonLat([candidatePoint.longitude, candidatePoint.latitude]);
+
+    const outerRing = new Feature({
+      geometry: new Point(coord),
+    });
+    outerRing.setStyle(
+      new Style({
+        image: new CircleStyle({
+          radius: 16,
+          fill: new Fill({ color: 'rgba(245, 158, 11, 0.22)' }),
+          stroke: new Stroke({ color: '#F59E0B', width: 2, lineDash: [4, 4] }),
+        }),
+      })
+    );
+
+    const pinDot = new Feature({
+      geometry: new Point(coord),
+    });
+    pinDot.setStyle(
+      new Style({
+        image: new CircleStyle({
+          radius: 8,
+          fill: new Fill({ color: '#F59E0B' }),
+          stroke: new Stroke({ color: '#FFFFFF', width: 2.5 }),
+        }),
+        text: new Text({
+          text: '선택 위치 (확인 필요)',
+          font: 'bold 12px Pretendard, sans-serif',
+          offsetY: -22,
+          fill: new Fill({ color: '#B45309' }),
+          stroke: new Stroke({ color: '#FFFFFF', width: 3 }),
+        }),
+      })
+    );
+
+    candidateSourceRef.current.addFeatures([outerRing, pinDot]);
+  }, [candidatePoint]);
 
   // 플로팅 내 위치 바로가기
   const handleRecenter = () => {
