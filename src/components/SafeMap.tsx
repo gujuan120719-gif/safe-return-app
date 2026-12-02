@@ -420,10 +420,34 @@ export const SafeMap: React.FC<SafeMapProps> = ({
         })
       );
 
+      // 출발/도착 핀과 실제 도로 시작/끝점이 건물 내부 등으로 떨어져 있을 경우 점선으로 자연스럽게 연결
+      const activeCoords = isSafeSelected ? safeCoords : shortestCoords;
+      const connectorFeatures: Feature[] = [];
+      if (activeCoords.length > 0) {
+        const userMerc = fromLonLat([currentCoords.longitude, currentCoords.latitude]);
+        const startSnap = activeCoords[0];
+        const endSnap = activeCoords[activeCoords.length - 1];
+
+        const connectorStyle = new Style({
+          stroke: new Stroke({
+            color: isSafeSelected ? 'rgba(5, 150, 105, 0.55)' : 'rgba(225, 29, 72, 0.55)',
+            width: 3,
+            lineDash: [4, 6],
+            lineCap: 'round',
+          }),
+        });
+
+        const startConn = new Feature({ geometry: new LineString([userMerc, startSnap]) });
+        startConn.setStyle(connectorStyle);
+        const endConn = new Feature({ geometry: new LineString([endSnap, destCoord]) });
+        endConn.setStyle(connectorStyle);
+        connectorFeatures.push(startConn, endConn);
+      }
+
       if (isSafeSelected) {
-        routeSourceRef.current.addFeatures([shortestRouteFeature, safeRouteFeature, destFeature]);
+        routeSourceRef.current.addFeatures([...connectorFeatures, shortestRouteFeature, safeRouteFeature, destFeature]);
       } else {
-        routeSourceRef.current.addFeatures([safeRouteFeature, shortestRouteFeature, destFeature]);
+        routeSourceRef.current.addFeatures([...connectorFeatures, safeRouteFeature, shortestRouteFeature, destFeature]);
       }
 
       // 새 경로가 계산되었을 때만 화면에 출발지와 목적지 전체가 들어오도록 자동 줌 (내비 주행 중 제외)

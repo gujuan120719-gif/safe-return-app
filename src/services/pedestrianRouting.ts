@@ -101,54 +101,182 @@ export async function fetchRealRoadRoutes(
 ): Promise<DualRouteResult> {
   const directDistance = getDistanceMeters(startLat, startLng, destLat, destLng);
 
-  // 1. OSRM Foot 기본 경로(최단 경로 + 대안 경로들) 비동기 호출
+  // 1. OSRM Foot 기본 경로(최단 + 대안 최대 3개) 비동기 호출
   const directPromise = fetchDirectOsrmFootRoutes(startLng, startLat, destLng, destLat, facilities);
 
-  // 2. 방범 시설물(CCTV / 가로등 밀집 지역)을 경유하는 안심 우회로 추가 질의
-  const bestFacility = findBestSafetyWaypoint(startLng, startLat, destLng, destLat, facilities);
-  const viaPromise = bestFacility
-    ? fetchViaWaypointOsrmFootRoute(startLng, startLat, bestFacility, destLng, destLat, facilities)
-    : Promise.resolve<WalkableRouteData | null>(null);
+  // 2. 진행 방향(출발->도착) 회랑 안에 있는 방범 시설물만 후보 경유지로 선별 (최대 2개)
+  const corridorWaypoints = findForwardCorridorWaypoints(startLng, startLat, destLng, destLat, facilities);
+  const viaPromises = corridorWaypoints.map((wp) =>
+    fetchViaWaypointOsrmFootRoute(startLng, startLat, wp, destLng, destLat, facilities)
+  );
 
-  const [directRoutes, viaRoute] = await Promise.all([directPromise, viaPromise]);
+  const [directRoutes, ...viaResults] = await Promise.all([directPromise, ...viaPromises]);
 
-  // 후보 경로군 결합
-  const allCandidates: WalkableRouteData[] = [...directRoutes];
-  if (viaRoute) {
-    allCandidates.push(viaRoute);
-  }
+  // 차량 전용 도로 및 유턴/왕복(왔다갔다) 구간 제거
+  const cleanDirectRoutes = directRoutes.filter((r) => !isRouteInvalid(r));
+  const shortestDirectDist =
+    cleanDirectRoutes.length > 0
+      ? Math.min(...cleanDirectRoutes.map((r) => r.distanceMeters))
+      : Infinity;
 
-  // 차량 전용 도로 필터링
-  const validRoutes = allCandidates.filter((r) => {
-    return !r.roadNames.some((name) => isForbiddenVehicleRoad(name));
-  });
-
-  // 듀얼 경로 선별 (안심 우회로 vs 최단 지름길)
-  if (validRoutes.length >= 2) {
-    // 안전 지수 최고점 경로 -> 안심 우회로
-    const safeCandidates = [...validRoutes].sort((a, b) => b.safetyScore - a.safetyScore);
-    const safeRoute = safeCandidates[0];
-
-    // 거리 최단 경로 -> 최단 지름길
-    const shortestCandidates = [...validRoutes].sort((a, b) => a.distanceMeters - b.distanceMeters);
-    let shortestRoute = shortestCandidates[0];
-
-    // 만약 최단과 안심이 동일 경로라면, 차순위 경로 매칭
-    if (safeRoute === shortestRoute && validRoutes.length > 1) {
-      if (shortestCandidates.length > 1) {
-        shortestRoute = shortestCandidates[1];
+  const cleanViaRoutes = viaResults
+    .filter((r): r is WalkableRouteData => r !== null)
+    .filter((r) => {
+      if (isRouteInvalid(r)) return false;
+      // 경유 우회로가 직행 최단 보행 경로보다 35%(또는 350m) 넘게 돌아가면 채택하지 않음
+      if (isFinite(shortestDirectDist)) {
+        if (r.distanceMeters > shortestDirectDist * 1.35 || r.distanceMeters > shortestDirectDist + 350) {
+          return false;
+        }
       }
-    }
+      return true;
+    });
+
+  const validRoutes: WalkableRouteData[] = [...cleanDirectRoutes, ...cleanViaRoutes];
+
+  // 듀얼 경로 선별 (안심 추천 vs 최단 지름길)
+  if (validRoutes.length >= 2) {
+    // 1) 거리 최단 경로 -> 최단 지름길
+    const shortestCandidates = [...validRoutes].sort((a, b) => a.distanceMeters - b.distanceMeters);
+    const shortestRoute = shortestCandidates[0];
+
+    // 2) 안전 지수 최고점 경로(동점이면 짧은 경로 우선) -> 안심 추천
+    const safeCandidates = [...validRoutes].sort((a, b) => {
+      if (b.safetyScore !== a.safetyScore) return b.safetyScore - a.safetyScore;
+      return a.distanceMeters - b.distanceMeters;
+    });
+    const safeRoute = safeCandidates[0];
 
     return { safeRoute, shortestRoute };
   } else if (validRoutes.length === 1) {
     const primary = validRoutes[0];
-    const derivedSafe = generateSafeDetourRoute(primary, facilities);
-    return { safeRoute: derivedSafe, shortestRoute: primary };
+    return { safeRoute: primary, shortestRoute: primary };
   }
 
   // 외부 통신 완전 단절 시 보행 안전 폴백
   return generatePedestrianAlleyFallback(startLng, startLat, destLng, destLat, directDistance, facilities);
+}
+
+/**
+ * 경로에 차량 전용 도로, 유턴, 또는 왔던 길을 되돌아가는(왔다갔다) 중복 구간이 있는지 검증합니다.
+ */
+function isRouteInvalid(route: WalkableRouteData): boolean {
+  if (route.roadNames.some((name) => isForbiddenVehicleRoad(name))) {
+    return true;
+  }
+  if (hasUturnStep(route.steps)) {
+    return true;
+  }
+  if (hasBacktrackingGeometry(route.coordinates)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 턴바이턴 안내 단계에 유턴(155도 이상 급선회)이 있는지 확인합니다.
+ */
+function hasUturnStep(steps: NavigationStep[]): boolean {
+  for (const step of steps) {
+    if (step.type === 'depart' || step.type === 'arrive') continue;
+    if (step.type === 'uturn' || step.modifier === 'uturn') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 경로 좌표열에서 같은 도로/골목을 왕복(갔다 되돌아오기)하는 구간이 있는지 기하학적으로 검출합니다.
+ */
+function hasBacktrackingGeometry(coordinates: [number, number][]): boolean {
+  if (coordinates.length < 4) return false;
+
+  const refLat = coordinates[0][1];
+  const refLng = coordinates[0][0];
+  const metersPerLat = 110540;
+  const metersPerLng = 111320 * Math.cos((refLat * Math.PI) / 180);
+
+  const pts = coordinates.map(([lng, lat]) => ({
+    x: (lng - refLng) * metersPerLng,
+    y: (lat - refLat) * metersPerLat,
+  }));
+
+  interface Segment {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    ux: number;
+    uy: number;
+    len: number;
+  }
+
+  const segments: Segment[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const dx = pts[i + 1].x - pts[i].x;
+    const dy = pts[i + 1].y - pts[i].y;
+    const len = Math.hypot(dx, dy);
+    if (len >= 5) {
+      segments.push({
+        x1: pts[i].x,
+        y1: pts[i].y,
+        x2: pts[i + 1].x,
+        y2: pts[i + 1].y,
+        ux: dx / len,
+        uy: dy / len,
+        len,
+      });
+    }
+  }
+
+  let overlappedMeters = 0;
+
+  for (let i = 0; i < segments.length; i++) {
+    const a = segments[i];
+    const midAx = (a.x1 + a.x2) / 2;
+    const midAy = (a.y1 + a.y2) / 2;
+
+    for (let j = i + 2; j < segments.length; j++) {
+      const b = segments[j];
+      // 반대 방향으로 진행하는지 내적 확인 (약 135도 이상 반대 방향)
+      const dot = a.ux * b.ux + a.uy * b.uy;
+      if (dot > -0.7) continue;
+
+      const midBx = (b.x1 + b.x2) / 2;
+      const midBy = (b.y1 + b.y2) / 2;
+
+      const distBtoA = pointToSegmentDist(midBx, midBy, a.x1, a.y1, a.x2, a.y2);
+      const distAtoB = pointToSegmentDist(midAx, midAy, b.x1, b.y1, b.x2, b.y2);
+
+      if (Math.min(distBtoA, distAtoB) < 16) {
+        const overlap = Math.min(a.len, b.len);
+        if (overlap > 12) return true;
+        overlappedMeters += overlap;
+        if (overlappedMeters > 20) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function pointToSegmentDist(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  const projX = x1 + t * dx;
+  const projY = y1 + t * dy;
+  return Math.hypot(px - projX, py - projY);
 }
 
 /**
@@ -166,7 +294,7 @@ async function fetchDirectOsrmFootRoutes(
 
   for (const base of endpoints) {
     try {
-      const url = `${base}/${startLng},${startLat};${destLng},${destLat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
+      const url = `${base}/${startLng},${startLat};${destLng},${destLat}?overview=full&geometries=geojson&steps=true&alternatives=3`;
       const res = await fetchWithTimeout(url, 4500);
 
       if (res && res.ok) {
@@ -199,15 +327,13 @@ async function fetchViaWaypointOsrmFootRoute(
 ): Promise<WalkableRouteData | null> {
   try {
     const url = `${FOSSGIS_FOOT_BASE}/${startLng},${startLat};${waypoint.longitude},${waypoint.latitude};${destLng},${destLat}?overview=full&geometries=geojson&steps=true`;
-    const res = await fetchWithTimeout(url, 5000);
+    const res = await fetchWithTimeout(url, 4500);
 
     if (res && res.ok) {
       const data = await res.json();
       if (data.code === 'Ok' && data.routes && data.routes[0]) {
         const parsed = parseRouteStepsAndScore(data.routes[0], facilities);
         if (parsed) {
-          // 경유 시설물 안심 가산점 부여
-          parsed.safetyScore = Math.min(99, parsed.safetyScore + 12);
           parsed.roadNames = Array.from(new Set([...parsed.roadNames, `안심 경유: ${waypoint.name}`]));
           return parsed;
         }
@@ -231,6 +357,7 @@ function parseRouteStepsAndScore(routeObj: any, facilities: SafetyFacility[]): W
 
   const roadNames: string[] = [];
   const steps: NavigationStep[] = [];
+  let hasSharpReversal = false;
 
   if (routeObj.legs) {
     for (const leg of routeObj.legs) {
@@ -239,6 +366,19 @@ function parseRouteStepsAndScore(routeObj: any, facilities: SafetyFacility[]): W
           if (s.name && !roadNames.includes(s.name)) {
             roadNames.push(s.name);
           }
+
+          // 회전 각도가 172도 이상(유턴성 급반전)이면 왔다갔다 경로로 판별
+          const m = s.maneuver;
+          if (m && m.type !== 'depart' && m.type !== 'arrive') {
+            if (typeof m.bearing_before === 'number' && typeof m.bearing_after === 'number') {
+              let diff = Math.abs(m.bearing_after - m.bearing_before) % 360;
+              if (diff > 180) diff = 360 - diff;
+              if (diff >= 172) {
+                hasSharpReversal = true;
+              }
+            }
+          }
+
           if (s.distance > 0 || s.maneuver?.type === 'arrive') {
             steps.push({
               instruction: formatManeuverInstruction(s),
@@ -247,12 +387,16 @@ function parseRouteStepsAndScore(routeObj: any, facilities: SafetyFacility[]): W
               durationSeconds: Math.round(s.duration || 0),
               location: s.maneuver?.location || [0, 0],
               modifier: s.maneuver?.modifier,
-              type: s.maneuver?.type || 'turn',
+              type: hasSharpReversal ? 'uturn' : (s.maneuver?.type || 'turn'),
             });
           }
         }
       }
     }
+  }
+
+  if (hasSharpReversal) {
+    return null;
   }
 
   // 보행 경로 35m 반경 내 실제 방범 시설물(CCTV / 가로등) 집계
@@ -292,57 +436,69 @@ function parseRouteStepsAndScore(routeObj: any, facilities: SafetyFacility[]): W
 }
 
 /**
- * 출발지와 도착지 사이에서 가장 적절한 '안심 경유 거점'을 선별합니다.
+ * 출발지->목적지 진행 방향(전방 회랑) 안에 있는 최적의 '안심 경유 거점' 최대 2곳을 선별합니다.
+ * 출발지 뒤편이나 막다른 길로 유턴하게 만드는 시설물은 원천 배제합니다.
  */
-function findBestSafetyWaypoint(
+function findForwardCorridorWaypoints(
   startLng: number,
   startLat: number,
   destLng: number,
   destLat: number,
   facilities: SafetyFacility[]
-): SafetyFacility | null {
-  if (!facilities || facilities.length === 0) return null;
+): SafetyFacility[] {
+  if (!facilities || facilities.length === 0) return [];
 
   const tripDist = getDistanceMeters(startLat, startLng, destLat, destLng);
-  if (tripDist < 100) return null; // 100m 이하 근거리는 직행
+  if (tripDist < 120) return []; // 120m 이하 근거리는 불필요한 경유 없이 직행
 
-  const midLat = (startLat + destLat) / 2;
-  const midLng = (startLng + destLng) / 2;
+  const metersPerLat = 110540;
+  const metersPerLng = 111320 * Math.cos((startLat * Math.PI) / 180);
+  const dx = (destLng - startLng) * metersPerLng;
+  const dy = (destLat - startLat) * metersPerLat;
+  const L = Math.hypot(dx, dy);
+  if (L < 1) return [];
 
-  // 출발/도착지에서 최소 40m 이상 떨어져 있고, 여정 중심 반경 내에 있는 시설물 필터링
-  const candidates = facilities.filter((f) => {
+  const maxPerpDist = Math.min(180, Math.max(55, L * 0.35));
+
+  const scored: { fac: SafetyFacility; score: number }[] = [];
+
+  for (const f of facilities) {
     const dStart = getDistanceMeters(startLat, startLng, f.latitude, f.longitude);
     const dDest = getDistanceMeters(destLat, destLng, f.latitude, f.longitude);
-    if (dStart < 35 || dDest < 35) return false;
+    if (dStart < 40 || dDest < 40) continue;
 
-    const dMid = getDistanceMeters(midLat, midLng, f.latitude, f.longitude);
-    return dMid < Math.max(300, tripDist * 0.7);
-  });
+    const fx = (f.longitude - startLng) * metersPerLng;
+    const fy = (f.latitude - startLat) * metersPerLat;
 
-  if (candidates.length === 0) return null;
+    // 출발지->목적지 벡터 상의 투영 비율 t (0.15 ~ 0.85 사이여야 진행 방향 앞쪽)
+    const t = (fx * dx + fy * dy) / (L * L);
+    if (t < 0.15 || t > 0.85) continue;
 
-  // 가중치(CCTV > 가로등) 및 위치 균형 우선
-  candidates.sort((a, b) => {
-    const scoreA = (a.safety_weight || 1) * 15 - getDistanceMeters(midLat, midLng, a.latitude, a.longitude) / 25;
-    const scoreB = (b.safety_weight || 1) * 15 - getDistanceMeters(midLat, midLng, b.latitude, b.longitude) / 25;
-    return scoreB - scoreA;
-  });
+    // 직선 경로로부터 수직 이탈 거리
+    const perpDist = Math.abs(fx * dy - fy * dx) / L;
+    if (perpDist > maxPerpDist) continue;
 
-  return candidates[0];
-}
+    // 시설물 가중치가 높고, 경로 이탈이 적은 거점 우선
+    const score = (f.safety_weight || 1) * 12 - perpDist / 12;
+    scored.push({ fac: f, score });
+  }
 
-/**
- * 단일 경로만 있는 경우, 큰길 위주 보행 가중치를 반영한 파생 안심 경로
- */
-function generateSafeDetourRoute(baseRoute: WalkableRouteData, facilities: SafetyFacility[]): WalkableRouteData {
-  return {
-    ...baseRoute,
-    distanceMeters: Math.round(baseRoute.distanceMeters * 1.15),
-    durationMinutes: Math.max(1, Math.round((baseRoute.distanceMeters * 1.15) / 67)),
-    safetyScore: Math.min(96, baseRoute.safetyScore + 10),
-    cctvCount: Math.max(3, baseRoute.cctvCount + 2),
-    lightCount: Math.max(6, baseRoute.lightCount + 4),
-  };
+  if (scored.length === 0) return [];
+  scored.sort((a, b) => b.score - a.score);
+
+  const selected: SafetyFacility[] = [scored[0].fac];
+  for (let i = 1; i < scored.length; i++) {
+    const candidate = scored[i].fac;
+    const farEnough = selected.every(
+      (s) => getDistanceMeters(s.latitude, s.longitude, candidate.latitude, candidate.longitude) >= 60
+    );
+    if (farEnough) {
+      selected.push(candidate);
+      if (selected.length >= 2) break;
+    }
+  }
+
+  return selected;
 }
 
 /**
