@@ -86,6 +86,7 @@ function formatManeuverInstruction(step: any): string {
 // ==============================================================================
 
 const FOSSGIS_FOOT_BASE = 'https://routing.openstreetmap.de/routed-foot/route/v1/foot';
+const PUBLIC_OSRM_FOOT_BASE = 'https://router.project-osrm.org/route/v1/foot';
 
 /**
  * 네이버 지도/카카오맵 보행자 모드처럼, 
@@ -161,21 +162,26 @@ async function fetchDirectOsrmFootRoutes(
   facilities: SafetyFacility[]
 ): Promise<WalkableRouteData[]> {
   const routes: WalkableRouteData[] = [];
-  try {
-    const url = `${FOSSGIS_FOOT_BASE}/${startLng},${startLat};${destLng},${destLat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
-    const res = await fetchWithTimeout(url, 5000);
+  const endpoints = [FOSSGIS_FOOT_BASE, PUBLIC_OSRM_FOOT_BASE];
 
-    if (res && res.ok) {
-      const data = await res.json();
-      if (data.code === 'Ok' && data.routes) {
-        for (const r of data.routes) {
-          const parsed = parseRouteStepsAndScore(r, facilities);
-          if (parsed) routes.push(parsed);
+  for (const base of endpoints) {
+    try {
+      const url = `${base}/${startLng},${startLat};${destLng},${destLat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
+      const res = await fetchWithTimeout(url, 4500);
+
+      if (res && res.ok) {
+        const data = await res.json();
+        if (data.code === 'Ok' && data.routes) {
+          for (const r of data.routes) {
+            const parsed = parseRouteStepsAndScore(r, facilities);
+            if (parsed) routes.push(parsed);
+          }
         }
       }
+      if (routes.length > 0) break;
+    } catch (e) {
+      console.warn(`OSRM Foot(${base}) 경로 질의 오류:`, e);
     }
-  } catch (e) {
-    console.warn('OSRM Foot 직접 경로 질의 오류:', e);
   }
   return routes;
 }

@@ -83,14 +83,29 @@ export const SafeMap: React.FC<SafeMapProps> = ({
   useEffect(() => {
     if (!mapElement.current) return;
 
-    const baseSource = vworldKey && vworldKey !== 'YOUR_VWORLD_API_KEY_HERE'
+    const hasVworldKey = Boolean(vworldKey && vworldKey !== 'YOUR_VWORLD_API_KEY_HERE');
+    const vworldSource = hasVworldKey
       ? new XYZ({
           url: `https://api.vworld.kr/req/wmts/1.0.0/${vworldKey}/Base/{z}/{y}/{x}.png`,
-          crossOrigin: 'anonymous',
+          maxZoom: 18, // 19레벨 이상 확대 시 깨진 타일 요청 대신 18레벨 타일을 부드럽게 확대 표시
         })
-      : new OSM();
+      : null;
 
-    const baseLayer = new TileLayer({ source: baseSource });
+    const baseLayer = new TileLayer({ source: vworldSource || new OSM() });
+
+    // 브이월드 타일 연속 오류(도메인 미등록/서버 장애) 발생 시 즉시 OSM 지도로 자동 전환
+    let tileErrorCount = 0;
+    let switchedToOsm = false;
+    if (vworldSource) {
+      vworldSource.on('tileloaderror', () => {
+        tileErrorCount++;
+        if (tileErrorCount >= 4 && !switchedToOsm) {
+          switchedToOsm = true;
+          console.warn('브이월드 타일 오류 감지로 OpenStreetMap 기본 지도로 자동 전환합니다.');
+          baseLayer.setSource(new OSM());
+        }
+      });
+    }
 
     const routeLayer = new VectorLayer({
       source: routeSourceRef.current,
@@ -181,6 +196,21 @@ export const SafeMap: React.FC<SafeMapProps> = ({
     const viewport = map.getViewport();
     viewport.addEventListener('pointercancel', clearLongPress);
 
+    // 노트북 트랙패드 핀치줌(Ctrl + 휠) 시 브라우저 전체 화면이 확대되어 망가지는 현상 차단
+    // 대신 지도 자체만 부드럽게 확대/축소되도록 변환
+    const handleWheelIntercept = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const view = map.getView();
+        const currentZoom = view.getZoom() ?? 16;
+        const step = e.deltaY < 0 ? 0.5 : -0.5;
+        const nextZoom = Math.min(19, Math.max(10, currentZoom + step));
+        view.setZoom(nextZoom);
+      }
+    };
+    const mapDiv = mapElement.current;
+    mapDiv.addEventListener('wheel', handleWheelIntercept, { passive: false });
+
     // 지도 단타 터치 처리:
     // - 시설물 마커 터치 시 팝업 표시
     // - 이미 목적지가 설정되었거나 내비 주행 중일 때는 실수 터치를 원천 차단!
@@ -228,6 +258,7 @@ export const SafeMap: React.FC<SafeMapProps> = ({
     return () => {
       clearLongPress();
       viewport.removeEventListener('pointercancel', clearLongPress);
+      mapDiv.removeEventListener('wheel', handleWheelIntercept);
       map.setTarget(undefined);
     };
   }, [vworldKey]);
@@ -469,9 +500,11 @@ export const SafeMap: React.FC<SafeMapProps> = ({
   const handleZoom = (delta: number) => {
     if (!mapRef.current) return;
     const view = mapRef.current.getView();
-    const currentZoom = view.getZoom() || 16;
+    view.cancelAnimations();
+    const currentZoom = view.getZoom() ?? 16;
+    const targetZoom = Math.min(19, Math.max(10, Math.round(currentZoom + delta)));
     view.animate({
-      zoom: currentZoom + delta,
+      zoom: targetZoom,
       duration: 200,
     });
   };

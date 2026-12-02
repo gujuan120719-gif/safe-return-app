@@ -35,17 +35,17 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
   let distToNextTurn = 0;
 
   if (steps.length > 0) {
-    // 사용자가 지나치지 않은 가장 가까운 다음 회전 지점 탐색
+    // 현재 위치에서 가장 가까운 다음 회전/도착 지점 탐색 (depart는 시작 직후에만 표시)
     let minDist = Infinity;
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
+      if (i === 0 && step.type === 'depart' && steps.length > 1) continue;
       if (step.location && step.location.length >= 2) {
         const d = getDistanceMeters(currentCoords.latitude, currentCoords.longitude, step.location[1], step.location[0]);
-        if (d < minDist && d > 12) {
+        if (d < minDist && d > 10) {
           minDist = d;
           currentStepIndex = i;
           distToNextTurn = Math.round(d);
-          break;
         }
       }
     }

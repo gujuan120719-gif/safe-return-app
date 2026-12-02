@@ -204,9 +204,18 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                 </div>
 
                 <div className="facility-summary-row">
-                  <span>⚠️ 어두운 골목 경유</span>
+                  {routeData.shortestRoute.safetyScore < 70 ? (
+                    <span>⚠️ 어두운 골목 경유</span>
+                  ) : (
+                    <>
+                      <span>📷 {routeData.shortestRoute.cctvCount}</span>
+                      <span>💡 {routeData.shortestRoute.lightCount}</span>
+                    </>
+                  )}
                 </div>
-                <p className="card-explain-text warning">사각지대 주의</p>
+                <p className={`card-explain-text ${routeData.shortestRoute.safetyScore < 70 ? 'warning' : ''}`}>
+                  {routeData.shortestRoute.safetyScore < 70 ? '사각지대 주의' : '최단 거리 보행'}
+                </p>
               </div>
             </div>
           )}

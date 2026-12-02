@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { SafeMap } from './components/SafeMap';
 import { SafeHeader } from './components/SafeHeader';
 import { ControlPanel } from './components/ControlPanel';
@@ -7,6 +7,7 @@ import { useGeolocation } from './hooks/useGeolocation';
 import { useSafeAlert } from './hooks/useSafeAlert';
 import { fetchNearbyFacilities } from './services/supabase';
 import { fetchRealRoadRoutes, DualRouteResult } from './services/pedestrianRouting';
+import { getDistanceMeters } from './utils/geo';
 import { SafetyFacility, MapFilterState, RouteType, DestinationPoint } from './types';
 import { AlertCircle } from 'lucide-react';
 
@@ -38,46 +39,104 @@ export default function App() {
     bell: true,
   });
 
-  // GPS 좌표 변경 시 주변 안전 시설물 데이터 갱신
+  const lastFacilityFetchRef = useRef<{ lat: number; lng: number; hadRealGps: boolean } | null>(null);
+  const lastRouteFetchRef = useRef<{ destLat: number; destLng: number; startLat: number; startLng: number; hadRealGps: boolean } | null>(null);
+  const facilitiesRef = useRef<SafetyFacility[]>(facilities);
+  facilitiesRef.current = facilities;
+
+  // GPS 좌표 변경 시 주변 안전 시설물 데이터 갱신 (200m 이상 이동 또는 첫 실제 GPS 수신 시에만 호출)
   useEffect(() => {
+    const prev = lastFacilityFetchRef.current;
+    const shouldFetch =
+      !prev ||
+      (!prev.hadRealGps && hasRealGps) ||
+      getDistanceMeters(prev.lat, prev.lng, coords.latitude, coords.longitude) > 200;
+
+    if (!shouldFetch) return;
+
+    lastFacilityFetchRef.current = {
+      lat: coords.latitude,
+      lng: coords.longitude,
+      hadRealGps,
+    };
+
     let isMounted = true;
-    fetchNearbyFacilities(coords.latitude, coords.longitude, 1500).then((data) => {
-      if (isMounted) {
-        setFacilities(data);
-      }
-    });
+    fetchNearbyFacilities(coords.latitude, coords.longitude, 1500)
+      .then((data) => {
+        if (isMounted) {
+          setFacilities(data);
+        }
+      })
+      .catch((err) => {
+        console.warn('주변 시설물 조회 오류:', err);
+      });
+
     return () => {
       isMounted = false;
     };
-  }, [coords.latitude, coords.longitude]);
+  }, [coords.latitude, coords.longitude, hasRealGps]);
 
   // 목적지가 설정되거나 변경되면 실제 보행 도로망(OSRM) 경로를 비동기 호출
+  // (GPS 미세 흔들림마다 API를 중복 호출해 로딩 스피너가 깜빡이는 버그 방지)
   useEffect(() => {
-    if (!destination || !coords) {
+    if (!destination) {
       setRouteData(null);
+      setIsLoadingRoute(false);
+      lastRouteFetchRef.current = null;
       return;
     }
 
+    const prev = lastRouteFetchRef.current;
+    const isSameDest =
+      prev &&
+      prev.destLat === destination.latitude &&
+      prev.destLng === destination.longitude;
+    const movedMeters = prev
+      ? getDistanceMeters(prev.startLat, prev.startLng, coords.latitude, coords.longitude)
+      : Infinity;
+    const justLockedRealGps = Boolean(prev && !prev.hadRealGps && hasRealGps);
+
+    if (isSameDest && !justLockedRealGps && movedMeters < 50) {
+      return;
+    }
+
+    lastRouteFetchRef.current = {
+      destLat: destination.latitude,
+      destLng: destination.longitude,
+      startLat: coords.latitude,
+      startLng: coords.longitude,
+      hadRealGps,
+    };
+
     let isCancelled = false;
-    setIsLoadingRoute(true);
+    if (!isSameDest || justLockedRealGps) {
+      setIsLoadingRoute(true);
+    }
 
     fetchRealRoadRoutes(
       coords.longitude,
       coords.latitude,
       destination.longitude,
       destination.latitude,
-      facilities
-    ).then((result) => {
-      if (!isCancelled) {
-        setRouteData(result);
-        setIsLoadingRoute(false);
-      }
-    });
+      facilitiesRef.current
+    )
+      .then((result) => {
+        if (!isCancelled) {
+          setRouteData(result);
+          setIsLoadingRoute(false);
+        }
+      })
+      .catch((err) => {
+        console.warn('보행 경로 탐색 오류:', err);
+        if (!isCancelled) {
+          setIsLoadingRoute(false);
+        }
+      });
 
     return () => {
       isCancelled = true;
     };
-  }, [destination, coords, facilities]);
+  }, [destination, coords.latitude, coords.longitude, hasRealGps]);
 
   // 임시 선택 핀 확정 시에만 실제 목적지로 변경
   const handleConfirmCandidatePoint = () => {
